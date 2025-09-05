@@ -4,7 +4,7 @@ import streamlit as st
 from src.database import get_db, SessionLocal
 from src.models import Tree, TreeUpdate, Photo, Reminder, Species, Settings
 from sqlalchemy import func, desc, and_, create_engine
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import sessionmaker, Session, joinedload
 from datetime import datetime
 import os
 import pandas as pd
@@ -21,6 +21,16 @@ from streamlit_extras.grid import grid
 import plotly.express as px
 import tempfile
 import uuid
+
+# Define project root and key paths for portability
+PROJ_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+STYLE_CSS_PATH = os.path.join(PROJ_ROOT, "src", "style.css")
+DEFAULT_LOGO_PATH = os.path.join(PROJ_ROOT, "data", "system", "logo.png")
+IMAGE_DIR = os.path.join(PROJ_ROOT, "data", "images")
+THUMBNAIL_DIR = os.path.join(IMAGE_DIR, "thumbnails")
+
+# Ensure thumbnail directory exists
+os.makedirs(THUMBNAIL_DIR, exist_ok=True)
 
 def reset_form_states():
     """Reset all form-related session state variables"""
@@ -312,13 +322,25 @@ def get_or_create_species(db, species_name):
         db.commit()
     return species
 
-def save_uploaded_images(uploaded_files):
-    """Save multiple uploaded images and return their paths"""
-    image_paths = []
-    for uploaded_file in uploaded_files:
-        path = save_uploaded_image(uploaded_file)
-        image_paths.append(path)
-    return image_paths
+def create_thumbnail(image_path, size=(300, 300)):
+    """Creates a thumbnail for a given image and returns its path."""
+    if not os.path.exists(image_path):
+        return None
+    try:
+        img = Image.open(image_path)
+        # Preserve aspect ratio
+        img.thumbnail(size)
+
+        # Construct thumbnail path
+        thumb_filename = f"thumb_{os.path.basename(image_path)}"
+        thumb_path = os.path.join(THUMBNAIL_DIR, thumb_filename)
+
+        # Save with optimization
+        img.save(thumb_path, "JPEG", quality=85, optimize=True)
+        return thumb_path
+    except Exception as e:
+        print(f"Error creating thumbnail for {image_path}: {e}")
+        return None
 
 def show_work_history(tree_id):
     """Display work history, trunk measurements, and reminders for a specific tree"""
@@ -507,7 +529,7 @@ def create_responsive_grid(trees, db):
                 with cols[j]:
                     create_tree_card(trees[idx], db)
 
-def create_tree_card(tree, db):
+def create_tree_card(tree):
     """Update create_tree_card function with more responsive layout"""
     with st.container():
         with st.expander(f"**{tree.tree_name.strip()}**  \n*{tree.species_info.name.strip()}*", expanded=False):
@@ -539,23 +561,29 @@ def create_tree_card(tree, db):
                     st.session_state.selected_tree = tree.id
                     st.rerun()
             
-            # Image handling
-            display_photo = (
-                db.query(Photo)
-                .filter(Photo.tree_id == tree.id, Photo.is_starred == 1)
-                .first()
-                or
-                db.query(Photo)
-                .filter(Photo.tree_id == tree.id)
-                .order_by(Photo.photo_date.desc())
-                .first()
-            )
-            
-            if display_photo and os.path.exists(display_photo.file_path):
-                st.image(display_photo.file_path, use_container_width =True)
-            else:
-                st.image("https://via.placeholder.com/150", use_container_width =True)
-            
+            # Image handling - Optimized to use pre-loaded photos
+            display_photo = None
+            if tree.photos:
+                # Prioritize starred photo
+                starred_photo = next((p for p in tree.photos if p.is_starred), None)
+                if starred_photo:
+                    display_photo = starred_photo
+                else:
+                    # Fallback to the latest photo
+                    display_photo = max(tree.photos, key=lambda p: p.photo_date)
+
+            # Use thumbnail if available, otherwise use full image
+            image_to_display = "https://via.placeholder.com/300" # Default placeholder
+            if display_photo:
+                thumb_path = getattr(display_photo, 'thumbnail_path', None)
+                if thumb_path and os.path.exists(thumb_path):
+                    image_to_display = thumb_path
+                elif os.path.exists(display_photo.file_path):
+                    # As a fallback, still use the full image if thumbnail is missing
+                    image_to_display = display_photo.file_path
+
+            st.image(image_to_display, use_container_width=True)
+
             # Rest of the card content...
             if tree.notes:
                 st.write("**Note:**", tree.notes)
@@ -810,20 +838,20 @@ def show_update_form(tree_id):
                             # Update tree's current girth
                             tree.current_girth = current_girth
                             
-                            # Save photos - only process once regardless of number of uploads
+                            # Save photos and create thumbnails
                             if uploaded_files:
-                                image_paths = save_uploaded_images(uploaded_files)
-                                
-                                for index, path in enumerate(image_paths):
-                                    photo_date = get_exif_date(path)
-                                    
-                                    photo = Photo(
-                                        tree_id=tree_id,
-                                        file_path=path,
-                                        photo_date=photo_date,
-                                        description=work_description
-                                    )
-                                    db.add(photo)
+                                for uploaded_file in uploaded_files:
+                                    file_path, thumbnail_path = save_uploaded_image(uploaded_file)
+                                    if file_path:
+                                        photo_date = get_exif_date(file_path)
+                                        photo = Photo(
+                                            tree_id=tree_id,
+                                            file_path=file_path,
+                                            thumbnail_path=thumbnail_path,
+                                            photo_date=photo_date,
+                                            description=work_description
+                                        )
+                                        db.add(photo)
                             
                             # Create reminder if specified
                             if st.session_state[session_key]:
@@ -965,15 +993,17 @@ def show_add_tree_form():
                     
                     # Handle photo if uploaded
                     if uploaded_file:
-                        image_path = save_uploaded_image(uploaded_file)
-                        photo = Photo(
-                            tree_id=new_tree.id,
-                            file_path=image_path,
-                            photo_date=datetime.now(),
-                            description="Initial photo"
-                        )
-                        db.add(photo)
-                        db.commit()
+                        file_path, thumbnail_path = save_uploaded_image(uploaded_file)
+                        if file_path:
+                            photo = Photo(
+                                tree_id=new_tree.id,
+                                file_path=file_path,
+                                thumbnail_path=thumbnail_path,
+                                photo_date=datetime.now(),
+                                description="Initial photo"
+                            )
+                            db.add(photo)
+                            db.commit()
                     
                     st.success(f"Tree {new_tree.tree_number} added successfully!")
                     st.session_state.page = "View Trees"
@@ -1260,26 +1290,27 @@ def fix_image_orientation(image_path):
         print(f"Error fixing image orientation: {str(e)}")
 
 def save_uploaded_image(uploaded_file):
-    """Save uploaded image to the images directory with orientation correction"""
-    image_dir = os.path.join('data', 'images')
-    os.makedirs(image_dir, exist_ok=True)
+    """Save uploaded image, create a thumbnail, and return their paths."""
+    # Ensure the main image directory exists
+    os.makedirs(IMAGE_DIR, exist_ok=True)
     
-    # Add microseconds to ensure unique filenames
+    # Create a unique filename
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     unique_id = str(uuid.uuid4())
     file_extension = os.path.splitext(uploaded_file.name)[1]
     filename = f"tree_{timestamp}_{unique_id}{file_extension}"
     
-    file_path = os.path.join(image_dir, filename)
+    file_path = os.path.join(IMAGE_DIR, filename)
     
     # Save the original uploaded file
     with open(file_path, "wb") as f:
         f.write(uploaded_file.getbuffer())
     
-    # Fix the orientation
+    # Fix orientation and create a thumbnail
     fix_image_orientation(file_path)
+    thumbnail_path = create_thumbnail(file_path)
     
-    return file_path
+    return file_path, thumbnail_path
 
 def save_uploaded_logo(uploaded_file):
     """Save uploaded logo to the images directory with orientation correction"""
@@ -1305,11 +1336,33 @@ def get_or_create_settings(db):
     if not settings:
         settings = Settings(
             app_title="Bonsai Tracker",
-            sidebar_image="C:\\Users\\loudo\\Desktop\\Bonsai Design\\Screenshot+2020-01-29+at+10.52.32+AM.png"
+            sidebar_image=DEFAULT_LOGO_PATH  # Use relative path
         )
         db.add(settings)
         db.commit()
     return settings
+
+def backfill_thumbnails(db: Session):
+    """One-time utility to generate thumbnails for existing photos."""
+    photos_to_update = db.query(Photo).filter(Photo.thumbnail_path == None).all()
+
+    if not photos_to_update:
+        st.info("All images already have thumbnails.")
+        return
+
+    progress_text = "Operation in progress. Please wait."
+    my_bar = st.progress(0, text=progress_text)
+
+    total = len(photos_to_update)
+    for i, photo in enumerate(photos_to_update):
+        thumb_path = create_thumbnail(photo.file_path)
+        if thumb_path:
+            photo.thumbnail_path = thumb_path
+        my_bar.progress((i + 1) / total, text=f"Processing {i+1}/{total}")
+
+    db.commit()
+    my_bar.empty()
+    st.success(f"Successfully generated thumbnails for {total} photos.")
 
 def show_settings_form():
     """Display and handle the settings form"""
@@ -1361,8 +1414,12 @@ def show_settings_form():
                         except Exception as e:
                             st.error(f"Error saving settings: {str(e)}")
                         
-                
-                                    # Function to confirm action
+            with st.expander("🛠️ Advanced Tools"):
+                st.info("These are one-time operations for maintenance.")
+                if st.button("Generate Missing Thumbnails"):
+                    with st.spinner("Processing... This may take a while for many images."):
+                        backfill_thumbnails(db)
+
             with st.expander("⚠️ Import Backup"):
                 st.warning("This action will **overwrite** all existing bonsai data. Make sure you have a recent backup before proceeding!")
 
@@ -1653,8 +1710,10 @@ def show_edit_species_form(species_id):
 def main():
     st.set_page_config(page_title="Bonsai Tracker", layout="wide", initial_sidebar_state="auto")
     
-    with open('C:\\Users\\loudo\\Desktop\\bonsai-tracker\\src\\style.css') as f:
-        st.markdown(f'<style>{f.read()}</style>', unsafe_allow_html=True)
+    # Use relative path for CSS file
+    if os.path.exists(STYLE_CSS_PATH):
+        with open(STYLE_CSS_PATH) as f:
+            st.markdown(f'<style>{f.read()}</style>', unsafe_allow_html=True)
     
     # Initialize session state
     if 'page' not in st.session_state:
@@ -1684,8 +1743,9 @@ def main():
             if settings.sidebar_image and os.path.exists(settings.sidebar_image):
                 st.image(settings.sidebar_image, use_container_width=True)
             else:
-                # Fallback to default logo
-                st.image("C:\\Users\\loudo\\Desktop\\Bonsai Design\\Screenshot+2020-01-29+at+10.52.32+AM.png", width=125)
+                # Fallback to default logo using relative path
+                if os.path.exists(DEFAULT_LOGO_PATH):
+                    st.image(DEFAULT_LOGO_PATH, use_container_width=True)
             
             # Create a container to push buttons to the bottom
             with st.container():
@@ -1747,26 +1807,27 @@ def main():
         
         db = SessionLocal()
         try:
-            # Query trees with their latest update dates
+            # Optimized query to fetch trees with their photos and species info eagerly
             trees_with_updates = (
-                db.query(
-                    Tree,
-                    # Get the most recent update date for each tree
-                    func.max(TreeUpdate.update_date).label('latest_update')
+                db.query(Tree)
+                .options(
+                    joinedload(Tree.photos),
+                    joinedload(Tree.species_info),
+                    joinedload(Tree.updates)
                 )
-                .outerjoin(TreeUpdate)  # Outer join to include trees with no updates
                 .filter(Tree.is_archived == 0)
-                .group_by(Tree.id)
-                .order_by(
-                    # Sort by latest update date descending, nulls last
-                    func.coalesce(func.max(TreeUpdate.update_date), 
-                                datetime(1900, 1, 1)).desc()
-                )
                 .all()
             )
-            
-            # Extract just the tree objects in the correct order
-            trees = [tree for tree, _ in trees_with_updates]
+
+            # Sort trees in Python based on the latest update
+            trees = sorted(
+                trees_with_updates,
+                key=lambda t: max(
+                    (u.update_date for u in t.updates),
+                    default=datetime(1900, 1, 1)
+                ),
+                reverse=True
+            )
             
             if trees:
                 # Create grid layout
@@ -1775,7 +1836,7 @@ def main():
                 for idx, tree in enumerate(trees):
                     with cols[idx % col_count]:
                         with st.container():
-                            create_tree_card(tree, db)
+                            create_tree_card(tree)
         finally:
             db.close()
     

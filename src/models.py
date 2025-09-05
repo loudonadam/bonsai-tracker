@@ -74,10 +74,11 @@ class Photo(Base):
     id = Column(Integer, primary_key=True)
     tree_id = Column(Integer, ForeignKey('trees.id'), nullable=False)
     file_path = Column(String(255), nullable=False)
+    thumbnail_path = Column(String(255)) # Path to the smaller thumbnail image
     photo_date = Column(DateTime, nullable=False)  # Date photo was taken
     upload_date = Column(DateTime, default=datetime.utcnow, nullable=False)
     description = Column(Text)
-    is_starred = Column(Integer, default=0)  # New column: 0 = not starred, 1 = starred
+    is_starred = Column(Integer, default=0)  # 0 = not starred, 1 = starred
     
     # Relationships
     tree = relationship("Tree", back_populates="photos")
